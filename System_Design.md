@@ -7,7 +7,7 @@ This is a comprehensive medical diagnosis and ICD-10 prediction system built wit
 The system now supports both single patient analysis and batch processing of multiple patients via CSV upload, making it suitable for both individual consultations and research/evaluation scenarios.
 
 ## System Architecture
-![Design architecture](https://github.com/userilyo/multi-modal-medical-ai/blob/main/attached_assets/architecture_diag.png)
+![Design architecture](https://github.com/userilyo/medical-diagnosis-system/blob/main/attached_assets/architecture_diag.png)
 
 ### Frontend Architecture
 - **Framework**: Streamlit-based web application
