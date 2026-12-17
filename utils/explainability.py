@@ -355,68 +355,25 @@ def create_confidence_visualization(final_prediction, llm_results):
 
 
 def create_model_agreement_visualization(llm_results, ml_predictions):
-    """Create visualization for model agreement analysis."""
+    """
+    Pairwise Cohen's kappa between models for ONE patient.
+
+    Each model contributes ALL the ICD-10 codes it proposed (not only its first
+    one). For every code proposed by any model we record whether each model
+    proposed it (1) or not (0); Cohen's kappa is computed on these paired
+    vectors. With a single patient the estimate rests on few codes, so the
+    batch view (all patients) is the one to report.
+    """
+    from utils.agreement import extract_model_codes, pairwise_kappa, plot_agreement_matrix, figure_to_base64
     try:
-        plt.figure(figsize=(12, 8))
-        
-        # Collect predictions from different models
-        model_predictions = {}
-        
-        # LLM predictions
-        if "individual_results" in llm_results:
-            for model_name, result in llm_results["individual_results"].items():
-                if result.get("status") == "success" and "response" in result:
-                    response = result["response"]
-                    if "diagnoses" in response and response["diagnoses"]:
-                        pred = response["diagnoses"][0]
-                        model_predictions[model_name.replace("-api", "").title()] = {
-                            'icd_code': pred.get('icd_code', ''),
-                            'confidence': pred.get('confidence', 0.0)
-                        }
-        
-        # ML predictions
-        if ml_predictions and "predictions" in ml_predictions:
-            for pred in ml_predictions["predictions"]:
-                model_predictions["Traditional ML"] = {
-                    'icd_code': pred.get('icd_code', ''),
-                    'confidence': pred.get('probability', 0.0)
-                }
-        
-        if len(model_predictions) > 1:
-            # Create agreement matrix
-            models = list(model_predictions.keys())
-            agreement_matrix = np.zeros((len(models), len(models)))
-            
-            for i, model1 in enumerate(models):
-                for j, model2 in enumerate(models):
-                    if i == j:
-                        agreement_matrix[i][j] = 1.0
-                    else:
-                        # Calculate agreement based on ICD code match
-                        code1 = model_predictions[model1]['icd_code']
-                        code2 = model_predictions[model2]['icd_code']
-                        if code1 and code2:
-                            agreement_matrix[i][j] = 1.0 if code1 == code2 else 0.0
-                        else:
-                            agreement_matrix[i][j] = 0.5  # Uncertain
-            
-            # Create heatmap
-            sns.heatmap(agreement_matrix, annot=True, cmap='RdYlGn', 
-                       xticklabels=models, yticklabels=models,
-                       vmin=0, vmax=1, center=0.5)
-            plt.title('Model Agreement Matrix')
-            plt.xlabel('Models')
-            plt.ylabel('Models')
-            
-            # Convert to base64
-            buffer = io.BytesIO()
-            plt.savefig(buffer, format='png', bbox_inches='tight', dpi=100)
-            buffer.seek(0)
-            plot_data = base64.b64encode(buffer.getvalue()).decode()
-            plt.close()
-            
-            return plot_data
-        
+        model_codes = extract_model_codes(llm_results, ml_predictions, include_ml=True)
+        model_codes = {m: c for m, c in model_codes.items() if c}
+        if len(model_codes) < 2:
+            return None
+        preds = {m: [codes] for m, codes in model_codes.items()}   # one case
+        kappa = pairwise_kappa(preds, mode="multilabel", level="full")
+        fig = plot_agreement_matrix(kappa, title="Pairwise Model Agreement (this patient, Cohen's \u03ba)")
+        return figure_to_base64(fig, dpi=100)
     except Exception as e:
         logger.error(f"Model agreement visualization failed: {e}")
         return None

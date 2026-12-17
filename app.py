@@ -45,7 +45,7 @@ from utils.lstm_verification import verify_icd_codes
 from utils.traditional_ml import feature_based_prediction
 from utils.rag_processor import retrieve_relevant_info
 from utils.ensemble import ensemble_predictions
-from utils.explainability import generate_explanation
+from utils.explainability1 import generate_explanation
 from utils.evaluation import calculate_metrics
 
 from data.icd10_ontology import get_hierarchical_codes
@@ -759,6 +759,31 @@ elif st.session_state.mode == "batch":
 
         # Create results DataFrame
         results_df = create_batch_results_df(st.session_state.batch_results)
+
+        # Pairwise Cohen's kappa across ALL patients in the batch (thesis Figure 5.8)
+        with st.expander("🤝 Model agreement across the batch (Cohen's κ)", expanded=False):
+            from utils.agreement import batch_predictions, pairwise_kappa, plot_agreement_matrix
+            import io as _io
+            include_ml = st.checkbox("Include Traditional ML", value=False, key="kappa_include_ml")
+            level = st.radio("Compare codes at", ["full", "category"], horizontal=True, key="kappa_level",
+                             help="full = complete code (E11.9); category = first three characters (E11)")
+            preds = batch_predictions(st.session_state.batch_results, include_ml=include_ml)
+            n_cases = len(next(iter(preds.values()))) if preds else 0
+            if len(preds) >= 2 and n_cases >= 1:
+                kappa = pairwise_kappa(preds, mode="multilabel", level=level)
+                fig = plot_agreement_matrix(kappa)
+                st.pyplot(fig)
+                st.caption(f"Cohen's κ computed on the full set of ICD-10 predictions from {n_cases} patients. "
+                           "Higher values (green) indicate stronger agreement beyond chance.")
+                st.dataframe(kappa.round(2))
+                buf = _io.BytesIO()
+                fig.savefig(buf, format="png", dpi=300, bbox_inches="tight")
+                st.download_button("Download figure (300 dpi PNG)", buf.getvalue(),
+                                   file_name="model_agreement_cohen_kappa.png", mime="image/png")
+                st.download_button("Download κ values (CSV)", kappa.round(4).to_csv().encode(),
+                                   file_name="model_agreement_cohen_kappa.csv", mime="text/csv")
+            else:
+                st.info("At least two models with successful predictions are needed.")
 
         # Show summary statistics
         col1, col2, col3, col4 = st.columns(4)

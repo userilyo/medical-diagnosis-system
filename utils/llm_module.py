@@ -1,14 +1,43 @@
 import json
-import random
 import re
 import requests
 import os
 import logging
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 # Set up logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Model IDs live here so a retired model is a one-line change.
+DEEPSEEK_MODEL = "deepseek-flash"
+GEMINI_MODEL = "gemini-3.8-flash"
+# These three go through OpenRouter. The dictionary keys are the app's internal
+# names, kept so the rest of the app still works.
+OPENROUTER_MODELS = {
+    "o1-preview": "openai/gpt-6.2-sol",
+    "openbiollm": "mistralai/mistral-large-4-0",       # NOT the real OpenBioLLM
+    "biomistral": "anthropic/claude-sonnet-5.5",       # NOT the real BioMistral
+}
+
+# What each internal name really calls. Show these in the UI and in reports.
+MODEL_LABELS = {
+    "deepseek-api": f"DeepSeek ({DEEPSEEK_MODEL})",
+    "deepseek": f"DeepSeek ({DEEPSEEK_MODEL})",
+    "gemini-api": f"Gemini ({GEMINI_MODEL})",
+    "gemini": f"Gemini ({GEMINI_MODEL})",
+    **OPENROUTER_MODELS,
+}
+
+REQUEST_TIMEOUT = 90   # seconds
+MAX_TOKENS = 8192      # reasoning tokens can count towards this limit
+
+SYSTEM_PROMPT = (
+    "You are a medical diagnostic assistant that analyzes patient symptoms and "
+    "provides potential diagnoses with ICD-10 codes. Respond only with JSON in this "
+    'format: {"diagnoses": [{"icd_code": "CODE", "condition": "NAME", '
+    '"confidence": FLOAT, "reasoning": "EXPLANATION"}]}'
+)
 
 # Define ICD-10 validation functions here to avoid circular imports
 def is_valid_icd10(code: str) -> bool:
@@ -21,8 +50,8 @@ def is_valid_icd10(code: str) -> bool:
     Returns:
         True if the code follows ICD-10 pattern, False otherwise
     """
-    # Basic ICD-10 pattern: letter followed by 2 digits, optionally followed by a dot and more digits
-    pattern = r'^[A-Z][0-9]{2}(\.[0-9]+)?$'
+    # Also accepts ICD-10-CM codes that contain letters, e.g. S72.001A or C4A.0
+    pattern = r'^[A-Z][0-9][0-9A-Z](\.[0-9A-Z]{1,4})?$'
     return bool(re.match(pattern, code))
 
 def standardize_icd10(code: str) -> str:
@@ -39,7 +68,7 @@ def standardize_icd10(code: str) -> str:
     code = code.strip().upper()
     
     # Check if it has the basic pattern of a letter followed by numbers
-    if re.match(r'^[A-Z]\d+$', code) and len(code) >= 3:
+    if re.match(r'^[A-Z]\d[0-9A-Z]{1,5}$', code):
         # Insert a dot after the first three characters if not present
         if len(code) > 3 and '.' not in code:
             code = code[:3] + '.' + code[3:]
@@ -47,6 +76,8 @@ def standardize_icd10(code: str) -> str:
     
     return code
 
+# NOTE: the next two functions return made-up values and are no longer called.
+# They are kept only in case another file imports them; otherwise delete them.
 def simulate_llm_response(text: str, model_name: str) -> Dict[str, Any]:
     """
     Simulate LLM responses for demonstration purposes.
@@ -226,379 +257,140 @@ Format your response as a JSON object with the following structure:
       "condition": "Condition name",
       "confidence": 0.XX,
       "reasoning": "Brief explanation of why this diagnosis is likely based on the symptoms"
-    }},
-    // additional diagnoses as needed
-  ]
-}}
-
-The confidence value should be between 0 and 1, where 1 indicates the highest confidence.
-List the most probable diagnoses first.
-"""
-    return base_prompt
-
-def call_deepseek_api(prompt: str) -> Dict[str, Any]:
-    """
-    Call the DeepSeek API to get a response for medical diagnosis.
-    
-    Args:
-        prompt: The medical prompt to send to the model
-    
-    Returns:
-        The parsed JSON response
-    """
-    api_key = os.environ.get("DEEPSEEK_API_KEY")
-    if not api_key:
-        logger.error("DeepSeek API key not found in environment variables")
-        return {"error": "API key not available", "diagnoses": []}
-    
-    logger.info("Calling DeepSeek API...")
-    
-    # DeepSeek API endpoint
-    api_url = "https://api.deepseek.com/v1/chat/completions"
-    
-    # Prepare the headers with API key
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json"
-    }
-    
-    # Prepare the payload
-    payload = {
-        "model": "deepseek-chat",  # Using the deepseek-chat model
-        "messages": [
-            {"role": "system", "content": "You are a medical diagnostic assistant that analyzes patient symptoms and provides potential diagnoses with ICD-10 codes. Always respond with JSON in the following format: {\"diagnoses\": [{\"icd_code\": \"CODE\", \"condition\": \"NAME\", \"confidence\": FLOAT, \"reasoning\": \"EXPLANATION\"}]}"},
-            {"role": "user", "content": prompt}
-        ],
-        "temperature": 0.2,
-        "max_tokens": 1024
-    }
-    
-    try:
-        response = requests.post(api_url, headers=headers, json=payload, timeout=30)
-        response.raise_for_status()
-        
-        # Parse the response
-        data = response.json()
-        logger.info("Received response from DeepSeek API")
-        
-        assistant_message = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-        
-        # Try to extract JSON from the response
-        json_match = re.search(r'\{\s*"diagnoses"\s*:\s*\[.+?\]\s*\}', assistant_message, re.DOTALL)
-        if json_match:
-            try:
-                return json.loads(json_match.group(0))
-            except json.JSONDecodeError:
-                logger.warning("Could not parse JSON from DeepSeek response pattern match")
-        
-        # If we couldn't extract JSON using regex, try to parse the entire response
-        try:
-            parsed_json = json.loads(assistant_message)
-            if "diagnoses" in parsed_json:
-                return parsed_json
-        except json.JSONDecodeError:
-            logger.warning("Could not parse JSON from DeepSeek full response")
-        
-        # If we got here, couldn't parse JSON
-        logger.warning(f"DeepSeek API returned non-JSON response: {assistant_message[:100]}...")
-        return {
-            "diagnoses": [
-                {
-                    "icd_code": "R69",
-                    "condition": "Illness, unspecified",
-                    "confidence": 0.7,
-                    "reasoning": "The symptoms provided could not be clearly mapped to a specific diagnosis by the DeepSeek API."
-                }
-            ]
-        }
-    
-    except Exception as e:
-        logger.error(f"Error calling DeepSeek API: {e}")
-        return {"error": str(e), "diagnoses": []}
-
-def call_gemini_api(prompt: str) -> Dict[str, Any]:
-    """
-    Call the Google Gemini API to get a response for medical diagnosis.
-    
-    Args:
-        prompt: The medical prompt to send to the model
-    
-    Returns:
-        The parsed JSON response
-    """
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        logger.error("Gemini API key not found in environment variables")
-        return {"error": "API key not available", "diagnoses": []}
-    
-    logger.info("Calling Gemini API...")
-    
-    # Gemini API endpoint - updated to use gemini-1.5-flash
-    api_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={api_key}"
-    
-    # Prepare the payload
-    payload = {
-        "contents": [
-            {
-                "parts": [
-                    {
-                        "text": "You are a medical diagnostic assistant that analyzes patient symptoms and provides potential diagnoses with ICD-10 codes. Always respond with JSON in the following format: {\"diagnoses\": [{\"icd_code\": \"CODE\", \"condition\": \"NAME\", \"confidence\": FLOAT, \"reasoning\": \"EXPLANATION\"}]}"
-                    },
-                    {
-                        "text": prompt
-                    }
-                ]
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 1024
-        }
-    }
-    
-    try:
-        response = requests.post(api_url, json=payload, timeout=30)
-        response.raise_for_status()
-        
-        # Parse the response
-        data = response.json()
-        logger.info("Received response from Gemini API")
-        
-        try:
-            text_response = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-            
-            # Try to extract JSON from the response
-            json_match = re.search(r'\{\s*"diagnoses"\s*:\s*\[.+?\]\s*\}', text_response, re.DOTALL)
-            if json_match:
-                try:
-                    return json.loads(json_match.group(0))
-                except json.JSONDecodeError:
-                    logger.warning("Could not parse JSON from Gemini response pattern match")
-            
-            # If we couldn't extract JSON using regex, try to parse the entire response
-            try:
-                parsed_json = json.loads(text_response)
-                if "diagnoses" in parsed_json:
-                    return parsed_json
-            except json.JSONDecodeError:
-                logger.warning("Could not parse JSON from Gemini full response")
-            
-            # If we got here, couldn't parse JSON
-            logger.warning(f"Gemini API returned non-JSON response: {text_response[:100]}...")
-        except (KeyError, IndexError) as e:
-            logger.error(f"Error parsing Gemini API response structure: {e}")
-        
-        # Fallback response if we can't parse anything useful
-        return {
-            "diagnoses": [
-                {
-                    "icd_code": "R69",
-                    "condition": "Illness, unspecified",
-                    "confidence": 0.7,
-                    "reasoning": "The symptoms provided could not be clearly mapped to a specific diagnosis by the Gemini API."
-                }
-            ]
-        }
-    
-    except Exception as e:
-        logger.error(f"Error calling Gemini API: {e}")
-        return {"error": str(e), "diagnoses": []}
-
-def call_openai_o1_api(prompt: str) -> Dict[str, Any]:
-    """
-    Call the OpenAI O1 Preview API via OpenRouter to get a response for medical diagnosis.
-    
-    Args:
-        prompt: The medical prompt to send to the model
-    
-    Returns:
-        The parsed JSON response
-    """
-    logger.info("Calling OpenAI O1 Preview API via OpenRouter...")
-    
-    try:
-        # Try to import OpenAI
-        try:
-            import openai
-        except ImportError:
-            logger.error("OpenAI library not installed")
-            return {"error": "OpenAI library not available", "diagnoses": []}
-        
-        # Use OpenRouter API configuration
-        openrouter_api_key = os.environ.get("OPENROUTER_API_KEY")
-        if not openrouter_api_key:
-            logger.error("OpenRouter API key not found in environment variables")
-            return {"error": "OpenRouter API key not available", "diagnoses": []}
-        
-        client = openai.OpenAI(
-            api_key=openrouter_api_key,
-            base_url="https://openrouter.ai/api/v1"
-        )
-        
-        # O1 models work better with direct, specific prompts
-        o1_prompt = f"""Analyze these patient symptoms and provide medical diagnoses with ICD-10 codes.
-
-Patient symptoms: {prompt.split('Patient symptoms:')[1].split('Format your response')[0].strip() if 'Patient symptoms:' in prompt else prompt}
-
-Please think through this step-by-step and provide your analysis as a JSON object:
-{{
-  "diagnoses": [
-    {{
-      "icd_code": "CODE",
-      "condition": "Condition name", 
-      "confidence": 0.XX,
-      "reasoning": "Detailed reasoning for this diagnosis"
     }}
   ]
 }}
 
-Focus on the most likely diagnoses based on the symptom presentation."""
+The confidence value should be between 0 and 1, where 1 indicates the highest confidence.
+Add more entries to the list as needed, with the most probable diagnoses first.
+Respond only with the JSON object.
+"""
+    return base_prompt
 
-        response = client.chat.completions.create(
-            model="openai/o1-preview",
-            messages=[{"role": "user", "content": o1_prompt}]
-        )
-        
-        logger.info("Received response from OpenAI O1 Preview API via OpenRouter")
-        
-        # Parse the response content
-        content = response.choices[0].message.content
-        logger.info(f"O1 Preview raw response: {content[:200]}...")  # Log first 200 chars for debugging
-        
-        # Try to parse as JSON, fallback to text parsing
+def get_api_key(name: str) -> Optional[str]:
+    """Read an API key, ignoring accidental spaces or newlines around it."""
+    return os.environ.get(name, "").strip() or None
+
+def error_result(message: str) -> Dict[str, Any]:
+    """A failed call: an error and no diagnoses, never a placeholder diagnosis."""
+    return {"error": message, "diagnoses": []}
+
+def parse_diagnoses(content: Optional[str], source: str) -> Dict[str, Any]:
+    """Find the diagnoses JSON in a reply, including inside code fences or prose."""
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", content or ""):
         try:
-            import json
-            parsed_response = json.loads(content)
-            logger.info(f"O1 Preview parsed JSON successfully with {len(parsed_response.get('diagnoses', []))} diagnoses")
-            return parsed_response
+            parsed, _ = decoder.raw_decode(content, match.start())
         except json.JSONDecodeError:
-            logger.info("O1 Preview response not JSON, using text extraction")
-            # If not JSON, try to extract information from text
-            extracted = extract_diagnoses_from_text(content)
-            logger.info(f"O1 Preview text extraction yielded {len(extracted.get('diagnoses', []))} diagnoses")
-            return extracted
-    
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get("diagnoses"), list):
+            return parsed
+    logger.error(f"{source} returned no usable diagnoses JSON")
+    return error_result(f"{source} returned no usable diagnoses JSON")
+
+def post_json(url: str, headers: Dict[str, str], payload: Dict[str, Any]) -> Dict[str, Any]:
+    """POST JSON and include the provider's explanation in any HTTP error."""
+    response = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
+    if not response.ok:
+        raise RuntimeError(f"HTTP {response.status_code}: {response.text[:300]}")
+    return response.json()
+
+def call_deepseek_api(prompt: str) -> Dict[str, Any]:
+    """Call the DeepSeek API and return the parsed diagnoses."""
+    api_key = get_api_key("DEEPSEEK_API_KEY")
+    if not api_key:
+        logger.error("DeepSeek API key not found in environment variables")
+        return error_result("DeepSeek API key not available")
+
+    logger.info(f"Calling DeepSeek API ({DEEPSEEK_MODEL})...")
+    try:
+        data = post_json(
+            "https://api.deepseek.com/chat/completions",
+            {"Authorization": f"Bearer {api_key}"},
+            {
+                "model": DEEPSEEK_MODEL,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.2,
+                "max_tokens": MAX_TOKENS,
+            },
+        )
+        return parse_diagnoses(data["choices"][0]["message"]["content"], "DeepSeek")
     except Exception as e:
-        logger.error(f"Error calling OpenAI O1 Preview API via OpenRouter: {str(e)}")
-        return {"error": str(e), "diagnoses": []}
+        logger.error(f"Error calling DeepSeek API: {e}")
+        return error_result(str(e))
+
+def call_gemini_api(prompt: str) -> Dict[str, Any]:
+    """Call the Google Gemini API and return the parsed diagnoses."""
+    api_key = get_api_key("GEMINI_API_KEY")
+    if not api_key:
+        logger.error("Gemini API key not found in environment variables")
+        return error_result("Gemini API key not available")
+
+    logger.info(f"Calling Gemini API ({GEMINI_MODEL})...")
+    try:
+        data = post_json(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+            # Sent as a header, not in the URL, so the key cannot leak into logs
+            {"x-goog-api-key": api_key},
+            {
+                "contents": [{"role": "user", "parts": [{"text": SYSTEM_PROMPT}, {"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.2,
+                    "maxOutputTokens": MAX_TOKENS,
+                    "responseMimeType": "application/json",
+                },
+            },
+        )
+        parts = data["candidates"][0]["content"]["parts"]
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        return parse_diagnoses(text, "Gemini")
+    except Exception as e:
+        logger.error(f"Error calling Gemini API: {e}")
+        return error_result(str(e))
+
+def call_openrouter_api(prompt: str, model_name: str) -> Dict[str, Any]:
+    """Call one of OPENROUTER_MODELS and return the parsed diagnoses."""
+    model_id = OPENROUTER_MODELS[model_name]
+    api_key = get_api_key("OPENROUTER_API_KEY")
+    if not api_key:
+        logger.error("OpenRouter API key not found in environment variables")
+        return error_result("OpenRouter API key not available")
+
+    logger.info(f"Calling {model_id} via OpenRouter...")
+    try:
+        data = post_json(
+            "https://openrouter.ai/api/v1/chat/completions",
+            {"Authorization": f"Bearer {api_key}"},
+            {
+                "model": model_id,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                "max_tokens": MAX_TOKENS,
+            },
+        )
+        if data.get("error"):
+            raise RuntimeError(str(data["error"])[:300])
+        return parse_diagnoses(data["choices"][0]["message"]["content"], model_id)
+    except Exception as e:
+        logger.error(f"Error calling {model_id} via OpenRouter: {e}")
+        return error_result(str(e))
+
+def call_openai_o1_api(prompt: str) -> Dict[str, Any]:
+    """Call the OpenAI model that replaced o1-preview."""
+    return call_openrouter_api(prompt, "o1-preview")
 
 def call_openbiollm_api(prompt: str) -> Dict[str, Any]:
-    """
-    Call OpenBioLLM via local hosting (simulation for now).
-    
-    Args:
-        prompt: The medical prompt to send to the model
-    
-    Returns:
-        The parsed JSON response
-    """
-    logger.info("Calling OpenBioLLM via OpenRouter...")
-    
-    try:
-        # Try to import OpenAI
-        try:
-            import openai
-        except ImportError:
-            logger.error("OpenAI library not installed")
-            return {"error": "OpenAI library not available", "diagnoses": []}
-        
-        # Use OpenRouter API configuration
-        openrouter_api_key = os.environ.get("OPENROUTER_API_KEY")
-        if not openrouter_api_key:
-            logger.error("OpenRouter API key not found in environment variables")
-            return {"error": "OpenRouter API key not available", "diagnoses": []}
-        
-        client = openai.OpenAI(
-            api_key=openrouter_api_key,
-            base_url="https://openrouter.ai/api/v1"
-        )
-        
-        # Use Mistral Large model optimized for medical analysis
-        response = client.chat.completions.create(
-            model="mistralai/mistral-large-2411",
-            messages=[
-                {"role": "system", "content": "You are OpenBioLLM, a specialized medical AI assistant trained on biomedical literature. Provide accurate medical diagnosis suggestions based on symptoms, using proper ICD-10 codes. Always respond in the requested JSON format."},
-                {"role": "user", "content": prompt}
-            ],
-            max_tokens=1000
-        )
-        
-        logger.info("Received response from OpenBioLLM (Mistral Large) via OpenRouter")
-        
-        # Parse the response content
-        content = response.choices[0].message.content
-        
-        # Try to parse as JSON, fallback to text parsing
-        try:
-            import json
-            parsed_response = json.loads(content)
-            return parsed_response
-        except json.JSONDecodeError:
-            # If not JSON, try to extract information from text
-            return extract_diagnoses_from_text(content)
-    
-    except Exception as e:
-        logger.error(f"Error calling OpenBioLLM API via OpenRouter: {str(e)}")
-        return {"error": str(e), "diagnoses": []}
+    """Call Mistral Large. This is not the real OpenBioLLM."""
+    return call_openrouter_api(prompt, "openbiollm")
 
 def call_biomistral_api(prompt: str) -> Dict[str, Any]:
-    """
-    Call BioMistral via local hosting (simulation for now).
-    
-    Args:
-        prompt: The medical prompt to send to the model
-    
-    Returns:
-        The parsed JSON response
-    """
-    logger.info("Calling BioMistral via OpenRouter...")
-    
-    try:
-        # Try to import OpenAI
-        try:
-            import openai
-        except ImportError:
-            logger.error("OpenAI library not installed")
-            return {"error": "OpenAI library not available", "diagnoses": []}
-        
-        # Use OpenRouter API configuration
-        openrouter_api_key = os.environ.get("OPENROUTER_API_KEY")
-        if not openrouter_api_key:
-            logger.error("OpenRouter API key not found in environment variables")
-            return {"error": "OpenRouter API key not available", "diagnoses": []}
-        
-        client = openai.OpenAI(
-            api_key=openrouter_api_key,
-            base_url="https://openrouter.ai/api/v1"
-        )
-        
-        # Use Claude model for medical analysis with BioMistral persona
-        response = client.chat.completions.create(
-            model="anthropic/claude-3.5-sonnet",
-            messages=[
-                {"role": "system", "content": "You are BioMistral, a medical AI model specialized in biomedical domain analysis. You have been trained on PubMed Central literature and excel at medical diagnosis. Provide accurate ICD-10 diagnostic suggestions based on symptoms. Always respond in the requested JSON format."},
-                {"role": "user", "content": prompt}
-            ],
-            max_tokens=1000
-        )
-        
-        logger.info("Received response from BioMistral (Claude 3.5 Sonnet) via OpenRouter")
-        
-        # Parse the response content
-        content = response.choices[0].message.content
-        
-        # Try to parse as JSON, fallback to text parsing
-        try:
-            import json
-            parsed_response = json.loads(content)
-            return parsed_response
-        except json.JSONDecodeError:
-            # If not JSON, try to extract information from text
-            return extract_diagnoses_from_text(content)
-    
-    except Exception as e:
-        logger.error(f"Error calling BioMistral API via OpenRouter: {str(e)}")
-        return {"error": str(e), "diagnoses": []}
+    """Call Claude Sonnet. This is not the real BioMistral."""
+    return call_openrouter_api(prompt, "biomistral")
 
 def call_ollama_api(model_name: str, prompt: str) -> Dict[str, Any]:
     """
@@ -631,9 +423,8 @@ def call_ollama_api(model_name: str, prompt: str) -> Dict[str, Any]:
     if model_name == "biomistral" or model_name == "biomistral-api":
         return call_biomistral_api(prompt)
     
-    # Fallback to simulated responses if no specific API found
-    logger.warning(f"No specific API found for {model_name}, using simulation")
-    return simulate_llm_response(prompt, model_name)
+    logger.error(f"No API configured for model {model_name}")
+    return error_result(f"No API configured for model {model_name}")
 
 def check_openai_api_key() -> bool:
     """
@@ -664,37 +455,19 @@ def check_gemini_api_key() -> bool:
     return bool(os.environ.get("GEMINI_API_KEY"))
 
 def get_available_models() -> List[str]:
-    """
-    Get the list of available models from API-based services.
-    
-    Returns:
-        List of 5 LLM model names available for use
-    """
+    """Get the models whose API key is set. May be empty."""
     available_models = []
-    
-    # Check for API-based services and add them
-    if check_deepseek_api_key():
+    if get_api_key("DEEPSEEK_API_KEY"):
         available_models.append("deepseek-api")
-    
-    if check_gemini_api_key():
+    if get_api_key("GEMINI_API_KEY"):
         available_models.append("gemini-api")
-    
-    if check_openai_api_key():
-        available_models.append("o1-preview")
-    
-    # Always add the medical-specialized models (simulated for now)
-    available_models.extend(["openbiollm", "biomistral"])
-    
-    # If no API models are available, return the full set anyway for demonstration
-    if not available_models:
-        logger.warning("No API keys available, using simulated models")
-        return ["deepseek", "gemini", "o1-preview", "openbiollm", "biomistral"]
-    
+    if get_api_key("OPENROUTER_API_KEY"):
+        available_models.extend(OPENROUTER_MODELS)
     return available_models
 
 def predict_with_llms(symptoms: str) -> Dict[str, Any]:
     """
-    Generate predictions using 5 LLMs: DeepSeek, Gemini, OpenBioLLM, BioMistral, and O1 Preview.
+    Generate predictions using the 5 configured LLMs (see MODEL_LABELS).
     
     Args:
         symptoms: The patient's symptoms text
@@ -705,29 +478,26 @@ def predict_with_llms(symptoms: str) -> Dict[str, Any]:
     # Get the 5 target models
     models = get_available_models()
     
-    # Ensure we have all 5 models (use simulated if API not available)
+    # Try all 5 models; one without an API key is reported as an error
     target_models = ["deepseek-api", "gemini-api", "o1-preview", "openbiollm", "biomistral"]
     
-    # Use available models or fallback to simulated versions
     final_models = []
     for model in target_models:
         if model in models:
             final_models.append(model)
         else:
-            # Add simulated version
             final_models.append(model.replace("-api", ""))
     
     results = {
         "models": final_models, 
         "predictions": [],
         "individual_results": {},  # Separate results for each LLM
-        "model_status": {}  # Track success/failure of each model
+        "model_status": {},  # Track success/failure of each model
+        "model_labels": {m: MODEL_LABELS[m] for m in final_models},  # What was really called
+        "all_failed": False
     }
     
     logger.info(f"Using 5 LLM models for predictions: {final_models}")
-    
-    # Track if any model call was successful
-    any_model_successful = False
     
     for model_name in final_models:
         try:
@@ -739,7 +509,7 @@ def predict_with_llms(symptoms: str) -> Dict[str, Any]:
             has_diagnoses = "diagnoses" in validated_response and len(validated_response["diagnoses"]) > 0
             has_error = validated_response.get("error") is not None
             
-            # Determine status - consider it successful if we have any diagnoses, even if there was an error
+            # Successful only if the model really returned a diagnosis
             if has_diagnoses:
                 status = "success"
             elif has_error:
@@ -757,7 +527,6 @@ def predict_with_llms(symptoms: str) -> Dict[str, Any]:
             
             # Add model predictions to combined results
             if "diagnoses" in validated_response:
-                any_model_successful = True
                 for diagnosis in validated_response["diagnoses"]:
                     results["predictions"].append({
                         "model": model_name,
@@ -775,131 +544,11 @@ def predict_with_llms(symptoms: str) -> Dict[str, Any]:
             }
             results["model_status"][model_name] = "error"
     
-    # If we didn't get any predictions, add fallback predictions
+    # If every model failed, say so. Never invent a diagnosis.
     if not results["predictions"]:
-        # Add a system note to indicate we're using traditional ML only
-        results["_system_note"] = "Using traditional ML approach due to LLM unavailability"
-        
-        # Add basic fallback predictions
-        results["predictions"] = [
-            {
-                "model": "fallback",
-                "icd_code": "I10",
-                "condition": "Essential hypertension",
-                "confidence": 0.85,
-                "reasoning": "Traditional ML analysis of symptoms suggests hypertension."
-            },
-            {
-                "model": "fallback",
-                "icd_code": "J18.9",
-                "condition": "Pneumonia, unspecified organism",
-                "confidence": 0.72,
-                "reasoning": "Traditional ML analysis of symptoms suggests respiratory condition."
-            }
-        ]
-        
-        # Check for our newly added conditions based on symptom text
-        symptom_text = symptoms.lower()
-        
-        # Palpitations/Cardiac arrhythmia
-        if any(term in symptom_text for term in ["palpitation", "heart racing", "fluttering", "irregular heartbeat"]):
-            results["predictions"].append({
-                "model": "fallback",
-                "icd_code": "I49.9",
-                "condition": "Cardiac arrhythmia, unspecified",
-                "confidence": 0.78,
-                "reasoning": "Patient reports palpitation symptoms suggesting cardiac arrhythmia."
-            })
-            
-        # Hematuria
-        if any(term in symptom_text for term in ["blood in urine", "bloody urine", "hematuria", "pink urine"]):
-            results["predictions"].append({
-                "model": "fallback",
-                "icd_code": "N02.9",
-                "condition": "Recurrent and persistent hematuria, unspecified",
-                "confidence": 0.82,
-                "reasoning": "Blood in urine indicates hematuria."
-            })
-            
-        # Tremor
-        if any(term in symptom_text for term in ["tremor", "shaking", "trembling", "hands shake", "rhythmic shaking", "involuntary"]):
-            results["predictions"].append({
-                "model": "fallback",
-                "icd_code": "G25.0",
-                "condition": "Essential tremor",
-                "confidence": 0.92,
-                "reasoning": "Patient exhibits rhythmic, involuntary tremor characteristic of essential tremor."
-            })
-            
-        # Dysphagia
-        if any(term in symptom_text for term in ["difficulty swallowing", "dysphagia", "food stuck"]):
-            results["predictions"].append({
-                "model": "fallback",
-                "icd_code": "K22.2",
-                "condition": "Esophageal obstruction",
-                "confidence": 0.76,
-                "reasoning": "Difficulty swallowing with sensation of food sticking suggests esophageal obstruction."
-            })
-            
-        # Pruritus (exclude scabies patterns)
-        if any(term in symptom_text for term in ["itchy", "itching", "pruritus"]) and not any(term in symptom_text for term in ["rash", "bumps", "night", "between fingers"]):
-            results["predictions"].append({
-                "model": "fallback",
-                "icd_code": "L29.9",
-                "condition": "Pruritus, unspecified",
-                "confidence": 0.72,
-                "reasoning": "Patient reports generalized itching without skin lesions."
-            })
-            
-        # Syncope
-        if any(term in symptom_text for term in ["faint", "syncope", "passed out", "loss of consciousness"]):
-            results["predictions"].append({
-                "model": "fallback",
-                "icd_code": "I95.1",
-                "condition": "Orthostatic hypotension",
-                "confidence": 0.74,
-                "reasoning": "Fainting episodes, especially when changing position, suggest orthostatic hypotension."
-            })
-            
-        # Epistaxis
-        if any(term in symptom_text for term in ["nosebleed", "epistaxis", "bleeding nose"]):
-            results["predictions"].append({
-                "model": "fallback",
-                "icd_code": "R04.0",
-                "condition": "Epistaxis",
-                "confidence": 0.90,
-                "reasoning": "Nosebleed is clearly epistaxis by definition."
-            })
-            
-        # Paresthesia
-        if any(term in symptom_text for term in ["tingling", "numbness", "pins and needles", "paresthesia"]):
-            results["predictions"].append({
-                "model": "fallback",
-                "icd_code": "R20.2",
-                "condition": "Paresthesia of skin",
-                "confidence": 0.85,
-                "reasoning": "Tingling or numbness in extremities indicates paresthesia."
-            })
-            
-        # Dyspareunia
-        if any(term in symptom_text for term in ["pain during sex", "painful intercourse", "dyspareunia"]):
-            results["predictions"].append({
-                "model": "fallback",
-                "icd_code": "N94.10",
-                "condition": "Unspecified dyspareunia",
-                "confidence": 0.88,
-                "reasoning": "Pain during intercourse indicates dyspareunia."
-            })
-            
-        # Tinnitus
-        if any(term in symptom_text for term in ["ringing in ears", "ear ringing", "tinnitus", "buzzing sound"]):
-            results["predictions"].append({
-                "model": "fallback",
-                "icd_code": "H93.19",
-                "condition": "Tinnitus, unspecified ear",
-                "confidence": 0.89,
-                "reasoning": "Patient reports ringing or buzzing in ears, classic for tinnitus."
-            })
+        results["all_failed"] = True
+        results["_system_note"] = "No LLM returned a diagnosis. See individual_results for the errors."
+        logger.error(results["_system_note"])
     
     # Keep track of which models contributed to the predictions
     model_contributions = {}
@@ -928,6 +577,10 @@ def validate_response(response: Dict[str, Any]) -> Dict[str, Any]:
         Cleaned and validated response
     """
     try:
+        # Keep the original error so a failed call is reported as failed
+        if response.get("error"):
+            return error_result(response["error"])
+        
         # Validate the response has the expected structure
         if "diagnoses" not in response:
             return {"error": "Missing diagnoses in response", "diagnoses": []}
@@ -936,36 +589,29 @@ def validate_response(response: Dict[str, Any]) -> Dict[str, Any]:
         valid_diagnoses = []
         for diagnosis in response.get("diagnoses", []):
             # Ensure the diagnosis has an ICD code and condition name
-            if "icd_code" not in diagnosis or "condition" not in diagnosis:
+            if not isinstance(diagnosis, dict) or not diagnosis.get("icd_code") or not diagnosis.get("condition"):
                 continue
                 
-            # Validate ICD-10 code format (simplified check)
-            icd_code = diagnosis["icd_code"]
+            # Standardize the code and skip anything that is not ICD-10 shaped
+            icd_code = standardize_icd10(str(diagnosis["icd_code"]))
             if not is_valid_icd10(icd_code):
-                # Try to standardize the code
-                icd_code = standardize_icd10(icd_code)
-                diagnosis["icd_code"] = icd_code
+                logger.warning("Skipping a diagnosis with an invalid ICD-10 code")
+                continue
+            diagnosis["icd_code"] = icd_code
             
-            # Ensure confidence is a float between 0 and 1
-            if "confidence" not in diagnosis or not isinstance(diagnosis["confidence"], (int, float)):
-                diagnosis["confidence"] = 0.7  # Default confidence
-            elif diagnosis["confidence"] > 1.0:
-                diagnosis["confidence"] = diagnosis["confidence"] / 100.0  # Convert percentage to decimal
+            # Confidence between 0 and 1; a missing value counts as 0, not a made-up score
+            try:
+                confidence = float(str(diagnosis.get("confidence")).strip().rstrip("%"))
+            except ValueError:
+                confidence = 0.0
+            if confidence > 1.0:
+                confidence /= 100.0  # Convert percentage to decimal
+            diagnosis["confidence"] = confidence if 0.0 <= confidence <= 1.0 else 0.0
                 
             valid_diagnoses.append(diagnosis)
         
-        # If no valid diagnoses, provide a fallback diagnosis instead of error
         if not valid_diagnoses:
-            return {
-                "diagnoses": [
-                    {
-                        "icd_code": "R69",
-                        "condition": "Illness, unspecified",
-                        "confidence": 0.6,
-                        "reasoning": "Unable to determine specific diagnosis from available information. Further clinical evaluation recommended."
-                    }
-                ]
-            }
+            return error_result("The model returned no valid diagnoses")
             
         return {"diagnoses": valid_diagnoses}
     except Exception as e:
