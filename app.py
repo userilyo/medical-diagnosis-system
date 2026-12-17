@@ -45,7 +45,7 @@ from utils.lstm_verification import verify_icd_codes
 from utils.traditional_ml import feature_based_prediction
 from utils.rag_processor import retrieve_relevant_info
 from utils.ensemble import ensemble_predictions
-from utils.explainability1 import generate_explanation
+from utils.explainability import generate_explanation
 from utils.evaluation import calculate_metrics
 
 from data.icd10_ontology import get_hierarchical_codes

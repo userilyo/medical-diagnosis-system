@@ -153,18 +153,18 @@ def display_results(final_prediction: Dict[str, Any], hierarchical_codes: Dict[s
             st.subheader("🎯 Feature Importance Analysis")
             import base64
             img_data = base64.b64decode(explanation["feature_importance_plot"])
-            st.image(img_data, caption="Text Features Contributing to Diagnosis", use_column_width=True)
+            st.image(img_data, caption="Text Features Contributing to Diagnosis", use_container_width=True)
         
         # Display confidence visualization
         if "confidence_plot" in explanation and explanation["confidence_plot"]:
             st.subheader("📊 Model Confidence Distribution")
             import base64
             img_data = base64.b64decode(explanation["confidence_plot"])
-            st.image(img_data, caption="Confidence Scores Across Different Models", use_column_width=True)
+            st.image(img_data, caption="Confidence Scores Across Different Models", use_container_width=True)
         
         # Display model agreement visualization
         if "agreement_plot" in explanation and explanation["agreement_plot"]:
             st.subheader("🤝 Model Agreement Analysis")
             import base64
             img_data = base64.b64decode(explanation["agreement_plot"])
-            st.image(img_data, caption="Agreement Matrix Between Different AI Models", use_column_width=True)
+            st.image(img_data, caption="Agreement Matrix Between Different AI Models", use_container_width=True)
